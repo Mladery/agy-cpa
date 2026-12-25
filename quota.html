@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AGY 5小时配额看板</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#0d1117; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+  header { padding:20px 24px; border-bottom:1px solid #21262d; display:flex; align-items:center; gap:16px; }
+  h1 { font-size:18px; margin:0; font-weight:600; }
+  .sub { color:#8b949e; font-size:13px; }
+  .wrap { padding:24px; display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:16px; }
+  .card { background:#161b22; border:1px solid #21262d; border-radius:12px; padding:18px; }
+  .email { font-size:14px; font-weight:600; word-break:break-all; }
+  .proj { color:#8b949e; font-size:12px; margin-top:2px; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; margin-top:10px; }
+  .ok { background:rgba(46,160,67,.15); color:#3fb950; }
+  .exhausted { background:rgba(248,81,73,.15); color:#ff7b72; }
+  .error { background:rgba(210,153,34,.15); color:#d29922; }
+  .unknown { background:rgba(139,148,158,.15); color:#8b949e; }
+  .group { background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:12px; margin-top:12px; }
+  .gname { font-size:13px; font-weight:600; }
+  .gdesc { color:#8b949e; font-size:11px; margin-top:2px; line-height:1.4; }
+  .brow { display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .blabel { font-size:12px; width:96px; color:#8b949e; }
+  .meter { flex:1; height:10px; background:#21262d; border-radius:999px; overflow:hidden; }
+  .meter > i { display:block; height:100%; border-radius:999px; }
+  .pct { font-size:13px; font-weight:700; width:52px; text-align:right; }
+  .reset { color:#8b949e; font-size:11px; margin-top:6px; }
+  .foot { color:#8b949e; font-size:12px; margin-top:12px; }
+  .controls { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  button { background:#21262d; color:#e6edf3; border:1px solid #30363d; border-radius:8px; padding:7px 14px; cursor:pointer; font-size:13px; }
+  button:hover { background:#30363d; }
+  .empty { color:#8b949e; padding:40px; text-align:center; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Antigravity 5小时配额看板</h1>
+    <div class="sub" id="gen">加载中…</div>
+  </div>
+  <div class="controls">
+    <span class="sub" id="clock"></span>
+    <button onclick="load(true)">强制刷新</button>
+  </div>
+</header>
+<div class="wrap" id="cards"></div>
+
+<script>
+const STATUS_TEXT = { ok:"充足", exhausted:"已耗尽/限流", error:"错误", unknown:"未知" };
+
+async function load(force){
+  try {
+    const url = "/api/quota/antigravity" + (force ? "?force=1" : "");
+    const r = await fetch(url, { cache:"no-store" });
+    const data = await r.json();
+    document.getElementById("gen").textContent = "更新于 " + (data.generated_at||"");
+    const cards = document.getElementById("cards");
+    cards.innerHTML = "";
+    const entries = data.entries || [];
+    if (entries.length === 0){ cards.innerHTML = '<div class="empty">未发现任何 Antigravity 凭证</div>'; return; }
+    for (const e of entries) cards.appendChild(renderCard(e));
+  } catch(err){
+    document.getElementById("gen").textContent = "加载失败: " + err.message;
+  }
+}
+
+function colorFor(pct){
+  if (pct >= 50) return "linear-gradient(90deg,#3fb950,#2ea043)";
+  if (pct >= 20) return "linear-gradient(90deg,#d29922,#bb8009)";
+  return "linear-gradient(90deg,#ff7b72,#da3633)";
+}
+
+function renderCard(e){
+  const div = document.createElement("div");
+  div.className = "card";
+  let groupsHtml = "";
+  for (const g of (e.groups||[])){
+    let buckets = "";
+    for (const b of g.buckets){
+      if (b.window !== "5h" && b.window !== "weekly") continue;
+      const pct = Math.round((b.remaining_fraction||0)*100);
+      const label = b.window === "5h" ? "5小时" : "每周";
+      buckets += `
+        <div class="brow">
+          <span class="blabel">${label}</span>
+          <span class="meter"><i style="width:${pct}%;background:${colorFor(pct)}"></i></span>
+          <span class="pct">${pct}%</span>
+        </div>
+        ${b.reset_time ? `<div class="reset">重置 ${fmtTime(b.reset_time)}</div>` : ""}`;
+    }
+    groupsHtml += `
+      <div class="group">
+        <div class="gname">${esc(g.display_name)}</div>
+        ${g.description ? `<div class="gdesc">${esc(g.description)}</div>` : ""}
+        ${buckets}
+      </div>`;
+  }
+  div.innerHTML = `
+    <div class="email">${esc(e.email)}</div>
+    <div class="proj">项目: ${esc(e.project_id||"")}</div>
+    <span class="badge ${e.status}">${STATUS_TEXT[e.status]||e.status}</span>
+    ${e.message ? `<div class="foot">${esc(e.message)}</div>` : ""}
+    ${groupsHtml || '<div class="foot">无配额数据</div>'}
+    <div class="foot">HTTP ${e.http_code||""} · ${esc(e.updated_at||"")}</div>
+  `;
+  return div;
+}
+
+function fmtTime(iso){
+  const d = new Date(iso);
+  if (isNaN(d)) return iso;
+  const diff = d - new Date();
+  if (diff <= 0) return d.toLocaleString() + " (已重置)";
+  const h = Math.floor(diff/3600000), m = Math.floor(diff%3600000/60000), s = Math.floor(diff%60000/1000);
+  const left = h>0?`${h}h${m}m`:(m>0?`${m}m${s}s`:`${s}s`);
+  return d.toLocaleString() + ` (约${left}后)`;
+}
+function esc(s){ return String(s==null?"":s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+
+setInterval(()=>{ document.getElementById("clock").textContent = new Date().toLocaleTimeString(); }, 1000);
+load();
+setInterval(()=>load(false), 30000);
+</script>
+</body>
+</html>
