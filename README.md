@@ -1,8 +1,8 @@
-# AGY Pool
+# AGY CPA
 
 English | [中文](README_CN.md)
 
-AGY Pool is a gateway for running a pool of Antigravity (AGY) accounts behind one OpenAI / Gemini / Claude / Codex / Grok-compatible endpoint. It is a deployment fork of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): upstream's routing core, translators and SDK are kept, and the fork's engineering is concentrated on the Antigravity pool — making many credentials behave like many ordinary installs, tracking a quota that upstream only publishes as fractions, and keeping each credential on its own egress.
+AGY CPA is a gateway for running a pool of Antigravity (AGY) accounts behind one OpenAI / Gemini / Claude / Codex / Grok-compatible endpoint. It is a deployment fork of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): upstream's routing core, translators and SDK are kept, and the fork's engineering is concentrated on the Antigravity pool — making many credentials behave like many ordinary installs, tracking a quota that upstream only publishes as fractions, and keeping each credential on its own egress.
 
 Upstream guides, full configuration reference and Management API docs: <https://help.router-for.me/>. This page describes the Antigravity layer, the secondary additions (Nebula, ocfree, egressd) and what this snapshot leaves out.
 
@@ -96,9 +96,9 @@ Minimal `endpoints.json` entry:
 Requires Go 1.26 or newer.
 
 ```bash
-go build -o agy-pool ./cmd/server
+go build -o agy-cpa ./cmd/server
 cp config.example.yaml config.yaml   # edit it first
-./agy-pool --config config.yaml
+./agy-cpa --config config.yaml
 ```
 
 Common flags: `--config <path>`, `--tui`, `--standalone`, `--local-model`, `--no-browser`, `--oauth-callback-port <port>`.

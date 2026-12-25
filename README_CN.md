@@ -1,8 +1,8 @@
-# AGY Pool
+# AGY CPA
 
 [English](README.md) | 中文
 
-AGY Pool 是把一组 Antigravity（AGY）账号池化后对外提供 OpenAI / Gemini / Claude / Codex / Grok 兼容接口的网关。它是 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 的部署分支：上游的路由内核、协议转换和 SDK 保留，本分支的工程量集中在 Antigravity 池——让很多凭证看起来像很多台普通安装、把上游只按比例公布的额度变成可调度的数字、让每个凭证走自己的出口。
+AGY CPA 是把一组 Antigravity（AGY）账号池化后对外提供 OpenAI / Gemini / Claude / Codex / Grok 兼容接口的网关。它是 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 的部署分支：上游的路由内核、协议转换和 SDK 保留，本分支的工程量集中在 Antigravity 池——让很多凭证看起来像很多台普通安装、把上游只按比例公布的额度变成可调度的数字、让每个凭证走自己的出口。
 
 上游指南、完整配置说明与管理接口文档见 <https://help.router-for.me/>。本文件说明 Antigravity 层、次要新增（Nebula、ocfree、egressd）以及这份快照不包含什么。
 
@@ -96,9 +96,9 @@ Antigravity 只按凭证、模型族和时间窗（5 小时与每周）公布剩
 需要 Go 1.26 或更高版本。
 
 ```bash
-go build -o agy-pool ./cmd/server
+go build -o agy-cpa ./cmd/server
 cp config.example.yaml config.yaml   # 先按需修改
-./agy-pool --config config.yaml
+./agy-cpa --config config.yaml
 ```
 
 常用参数：`--config <path>`、`--tui`、`--standalone`、`--local-model`、`--no-browser`、`--oauth-callback-port <port>`。
