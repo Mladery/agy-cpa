@@ -1,39 +1,54 @@
-# Nebula CPA
+# AGY Pool
 
 English | [中文](README_CN.md)
 
-Nebula CPA is a deployment fork of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): the same OpenAI / Gemini / Claude / Codex / Grok compatible gateway, plus an in-process random router for third-party free-tier APIs and the egress, scheduling and quota plumbing that keeps such a pool usable.
+AGY Pool is a gateway for running a pool of Antigravity (AGY) accounts behind one OpenAI / Gemini / Claude / Codex / Grok-compatible endpoint. It is a deployment fork of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): upstream's routing core, translators and SDK are kept, and the fork's engineering is concentrated on the Antigravity pool — making many credentials behave like many ordinary installs, tracking a quota that upstream only publishes as fractions, and keeping each credential on its own egress.
 
-Upstream guides, configuration reference and Management API docs: <https://help.router-for.me/>. Everything documented there still applies. This page only covers what the fork adds and what this snapshot leaves out.
+Upstream guides, full configuration reference and Management API docs: <https://help.router-for.me/>. This page describes the Antigravity layer, the secondary additions (Nebula, ocfree, egressd) and what this snapshot leaves out.
 
-## What the fork adds
+## The Antigravity layer
 
-### 1. Nebula — weighted random router for free-tier channels
+### Per-credential traffic shape
 
-`internal/nebula` is a self-contained router that lives inside the gateway. It knows nothing about OAuth credentials or the provider registry: an upstream is a base URL, one or more API keys, a wire protocol and a model list.
+Native Antigravity installs are one-device-one-account. When one proxy serves dozens of credentials, anything global clusters them upstream. The fork therefore derives every identity-bearing detail from the credential itself:
 
-Two entry points, each with its own switch:
+- **Request cloaking** (`antigravity_executor_cloak.go`): every translated request leaves with the native wire shape — the official Antigravity system instruction in `systemInstruction`, tools untouched, and the client's system prompt carried in the final user turn behind the tool-disable directive. `antigravity.sensitive-words` optionally obfuscates configured words in system instructions with zero-width characters.
+- **Device profile** (`antigravity_device_profile.go`): hostname, build number and feature-flag identity are derived deterministically from the credential ID, so they stay stable across restarts and differ across accounts.
+- **Control plane and telemetry**: per-credential Unleash feature-flag sessions (register once, periodic fetch, 60-second metric posts, each with its own instance and connection id), the native `listExperiments` / `recordCodeAssistMetrics` calls around model traffic, and play log uploads to `play.googleapis.com` reproduce the request surface of a native client.
+- **Version**: the client version reported upstream is read from the hub with a built-in fallback.
+- **Reasoning replay**: the Antigravity reasoning-replay cache and signature cache round-trip thought signatures across turns; `antigravity-signature-cache-enabled` and `antigravity-signature-bypass-strict` control the cache.
 
-| Model id | What it draws |
-|---|---|
-| `nebula-<canonical>` | a channel serving `<canonical>` (weighted random among live routes) |
-| `nebula-allmodel` | a canonical model first, then a channel within it |
+### Quota-aware scheduling
 
-Highlights:
+Antigravity publishes quota only as a remaining fraction per credential, model family and window (5-hour and weekly) — there is no absolute token budget in the response. The pool measures what it needs instead:
 
-- **Channels** (`endpoints.json`): base URL, single key or an `api_keys` rotation pool, wire protocol (`chat` or `responses`), client identity to present upstream (`workbuddy` / `codex` / `claude` / `cursor` / `opencode` / `off`), optional `rpm` and `max_concurrency` caps, and an optional per-channel `proxies` pool that pins each key to its own exit and fails over on breakage.
-- **Models and routes** (`models.json`): canonical model name plus per-channel routes. Each route maps to the channel's own model id (`upstream`) and carries a weight; `models.json` doubles as the whitelist.
-- **Cooldowns by failure class**: 400/404/413/422 are recorded without cooling the channel down; 401/403 cool for 3 minutes; 429/5xx for 30 seconds. With a key pool, a 429/401 cools only the current key and the next request moves to the next key immediately. A 2xx clears the counter.
-- **Request hygiene**: chat bodies are filtered to a known field set before routing (token bounds, temperature range, `n=1`, role normalization), and the response reports any rewritten field in `x-nebula-filtered`. Requests ask for `accept-encoding: identity` and still decode `br` / `gzip` / `deflate` / `zstd` defensively; non-text responses are summarised instead of echoed.
-- **Quota**: a daily call ledger per caller, a global daily limit, a per-caller opt-out list, and a master switch. Quota is checked before dispatch so an exhausted caller fails fast.
-- **Storage**: one directory, `NEBULA_HOME` (default `/opt/nebula`), four JSON files — `endpoints.json`, `models.json`, `settings.json`, `quota.json`. Every write is atomic (temp file + rename).
-- **Routes**: requests to `/v1/chat/completions` with a `nebula-*` model are intercepted in-process. The bridge `/_nebula/v1/*` is bound to local callers only.
-- **Admin**: `/v0/management/nebula/*` (state, settings, modes, alias rules, unlimited list, endpoint upsert/delete/probe, model discover/group/upsert).
+- **Quota calibration**: every credential's remaining fraction is sampled and each observed drop is paired with the tokens that credential served in the same interval, so "1% of a Pro 5-hour window" can be expressed in tokens. The public quota dashboard renders the killed share of the pool next to the upstream queue pool instead of exposing per-credential mailboxes and project ids.
+- **Quota-exceeded policies**: on quota exhaustion the gateway can switch project or switch the preview model per config, and reset quota state on demand.
+- **Per-account daily quota**: successful requests are counted per account, per model family (Gemini and Claude separately), persisted to JSON and reset at Beijing midnight (`/v0/management/account-daily-quota` and `/account-daily-quota/usage`).
+- **Credential breaker**: an optional per-credential quota breaker (`CredentialBreaker`, off by default) removes a credential from routing when its own Antigravity quota runs out.
+- **Cache refund**: recorded cache spend can be refunded against an account's daily count (`/quota/cache-refund`).
+- **gemini-4 gate**: `gemini-4` is served only to callers holding an Antigravity credential whose own catalog includes `gemini-4`; callers cannot ride someone else's entitlement.
+- **Credential weights**: each credential carries a routing weight (`credentialweight`), so a pool can be sized rather than strictly round-robin.
 
-Minimal shape of the three files:
+### Pool operations and egress isolation
+
+- **Pool management**: `/v0/management/pool/status` (members, allowed, kicked, last pinned), `pool/kick`, `pool/reset-kicks`, `pool/refresh` (re-read group membership), `pool/health-check` (immediate delay test that auto-kicks dead nodes), `pool-credential-limit`.
+- **egressd** (`cmd/egressd`): one listening port speaking SOCKS5; the SOCKS5 **username is the credential key** and decides which upstream node the stream leaves through. Credentials are packed a few per exit IP; when one credential reports an egress-attributable failure, the whole node is blacklisted and every credential on it is migrated. Control operations run over a UNIX socket.
+- **Egress wiring** (`egress-pool` config: `enabled`, `socks-addr`, `control-socket`, `report-cooldown-seconds`): with the pool enabled every Antigravity request — including the OAuth token refresh — leaves through it, so a credential never appears from the host's own address. The proxy client lives in `internal/egresspool`; without `egress-pool.enabled` the legacy per-auth / global `proxy-url` behaviour is unchanged.
+
+### Other scheduling hardening
+
+The generic scheduler gained per-credential budgets (requests-per-minute, daily quota, concurrency caps, exemption list), immediate dropping of credentials that report a daily limit (restored at the next UTC midnight), periodic quota refresh from provider usage endpoints, and a stream completeness check that tolerates formatting variations in `finish_reason`.
+
+## Secondary additions
+
+### Nebula — weighted random router for free-tier channels
+
+`internal/nebula` is an in-process router for third-party free-tier APIs. Requests for `nebula-<canonical>` draw a weighted-random live channel; `nebula-allmodel` draws a model first, then a channel. Channels (`endpoints.json`) carry base URL, a single key or an `api_keys` rotation pool, wire protocol (`chat` / `responses`), client identity (`workbuddy` / `codex` / `claude` / `cursor` / `opencode` / `off`), optional `rpm` and `max_concurrency` caps and a per-channel proxy pool. Routes live in `models.json`; state in `NEBULA_HOME` (default `/opt/nebula`: `endpoints.json`, `models.json`, `settings.json`, `quota.json`), all writes atomic. Cooldowns are tiered by failure class (400/404/413/422 record only; 401/403 three minutes; 429/5xx thirty seconds), with per-key rotation inside a channel. Requests are filtered to a known field set (`x-nebula-filtered` reports rewritten fields), and quota is checked before dispatch so an exhausted caller fails fast. Admin: `/v0/management/nebula/*`.
+
+Minimal `endpoints.json` entry:
 
 ```json
-// endpoints.json
 [
   {
     "id": "vendor-a",
@@ -49,8 +64,9 @@ Minimal shape of the three files:
 ]
 ```
 
+`models.json` maps canonical names to routes:
+
 ```json
-// models.json
 [
   {
     "id": "some-model",
@@ -63,39 +79,16 @@ Minimal shape of the three files:
 ]
 ```
 
-```json
-// settings.json
-{
-  "enabled": true,
-  "daily_limit": 50,
-  "modes": ["model", "allmodel"],
-  "alias_prefixes": ["kiro-"],
-  "proxy_url": ""
-}
-```
+`settings.json` holds `enabled`, `daily_limit`, `modes` (`["model","allmodel"]`), `alias_prefixes` and `proxy_url`. Leave `proxy_url` empty for direct connections; Go's transport would otherwise silently pick up the process-wide `HTTPS_PROXY`, and a free tier reached through the wrong egress answers 403 with no clue why.
 
-Leave `proxy_url` empty for a direct connection. Go's transport would otherwise pick up the process-wide `HTTPS_PROXY` silently, and a free tier reached through the wrong egress answers 403 with no clue why.
+### ocfree — local bridge for opencode free models
 
-### 2. ocfree — local bridge for opencode free models
-
-`internal/ocfree` exposes a free-model upstream behind a local OpenAI-compatible endpoint. The upstream gate wants a specific client TLS fingerprint and an agent tool set, so the bridge replays a recorded ClientHello via uTLS and injects the tool template when the request has none. Concurrency caps, session rotation and per-request proxy lists are supported. Status and forced refresh: `/v0/management/free-models` and `/v0/management/free-models/refresh`.
-
-### 3. egressd — single-port SOCKS5 egress gateway
-
-`cmd/egressd` is the companion daemon for credential pools that must not share an exit IP by accident:
-
-- one listening port speaking SOCKS5; the SOCKS5 **username is the credential key**, and the username decides which upstream node the stream leaves through;
-- credentials are packed several per exit IP; when one credential reports an egress-attributable failure, the whole node is blacklisted and every credential on it is migrated;
-- control operations (report a failure, inspect state) run over a UNIX socket, so the process keeps a single listening port.
-
-### 4. Credential scheduling hardening
-
-The gateway scheduler gained per-credential budgets: requests-per-minute, daily quota and concurrency caps with an exemption list, an immediate "exhausted" drop for credentials that report a daily limit (restored at the next UTC midnight), periodic quota refresh from provider usage endpoints, and a stream completeness check that accepts formatting variations in `finish_reason` instead of flagging a finished stream as truncated.
+`internal/ocfree` exposes an opencode free-model upstream behind a local OpenAI-compatible endpoint: it replays a recorded ClientHello through uTLS to satisfy the upstream's client fingerprint check and injects the agent tool template when the request has none. Supports concurrency caps, session rotation and per-request proxy lists. Status and refresh: `/v0/management/free-models`, `/v0/management/free-models/refresh`.
 
 ## What is not here
 
-- No web portal, no Discord login layer; this snapshot ships only the Go gateway and its command-line tools.
-- No provider-specific paid relays and no account registration tooling.
+- No web portal, no Discord login layer, no account registration tooling; this snapshot ships only the Go gateway and its command-line tools.
+- No provider-specific paid relays.
 - No deployment configuration, credentials or operator model tables. `auths/` is a placeholder; `config.example.yaml` is the starting point.
 
 ## Build and run
@@ -103,14 +96,14 @@ The gateway scheduler gained per-credential budgets: requests-per-minute, daily 
 Requires Go 1.26 or newer.
 
 ```bash
-go build -o cli-proxy-api ./cmd/server
+go build -o agy-pool ./cmd/server
 cp config.example.yaml config.yaml   # edit it first
-./cli-proxy-api --config config.yaml
+./agy-pool --config config.yaml
 ```
 
 Common flags: `--config <path>`, `--tui`, `--standalone`, `--local-model`, `--no-browser`, `--oauth-callback-port <port>`.
 
-Optional daemon:
+Egress gateway:
 
 ```bash
 go build -o egressd ./cmd/egressd
@@ -122,14 +115,16 @@ go build -o egressd ./cmd/egressd
 |---|---|
 | `cmd/server/` | gateway entrypoint |
 | `cmd/egressd/` | single-port SOCKS5 egress gateway |
-| `internal/nebula/` | random router, channel pool, quota, egress, admin surface |
+| `internal/runtime/executor/antigravity_*.go` | Antigravity executor: cloaking, device profile, control plane, telemetry, reasoning replay, credits |
+| `internal/auth/antigravity/` | Antigravity OAuth login and credential files |
+| `internal/egresspool/` | proxy-side client of egressd |
+| `internal/api/` | Gin routes, quotas, pricing gates, management handlers |
+| `internal/nebula/` | random router for free-tier channels |
 | `internal/ocfree/` | opencode free-model bridge |
-| `internal/api/` | Gin routes, middleware, management handlers |
-| `internal/runtime/executor/` | per-provider executors |
 | `internal/thinking/` | reasoning/thinking pipeline |
 | `internal/translator/` | protocol translators |
 | `sdk/cliproxy/` | embeddable SDK (`docs/sdk-*.md`) |
 
 ## License and attribution
 
-MIT — see [LICENSE](LICENSE). Upstream copyright notices are retained. Nebula, ocfree, egressd and the scheduling changes are additions of this fork; for issues about those, open an issue here. For upstream features, refer to [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
+MIT — see [LICENSE](LICENSE). Upstream copyright notices are retained. The Antigravity pool layer, Nebula, ocfree, egressd and the scheduling changes are additions of this fork; for issues about those, open an issue here. For upstream features, refer to [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
